@@ -22,7 +22,7 @@ function store(mode, fn) {
     open.onsuccess = () => { const tx = open.result.transaction('f', mode), req = fn(tx.objectStore('f')); tx.oncomplete = () => ok(req.result); tx.onerror = () => fail(tx.error); };
   });
 }
-const remember = () => store('readwrite', (s) => s.put({ name: S.name, blob: S.xlsx, unsaved: S.unsaved, loadedAt: S.loadedAt }, 'last')).catch(() => {});
+const remember = () => store('readwrite', (s) => s.put({ name: S.name, blob: S.xlsx, unsaved: S.unsaved, loadedAt: S.loadedAt, handle: S.handle, base: S.base }, 'last')).catch(() => {});
 
 function screen(html, buttons = []) {
   main.innerHTML = html; bar.innerHTML = '';
@@ -36,7 +36,7 @@ function screen(html, buttons = []) {
 }
 const back = (label, fn) => { const b = document.createElement('button'); b.className = 'nav'; b.textContent = '‹ ' + label; b.onclick = fn; main.prepend(b); };
 
-// Excel immer als Download (Android teilt keine xlsx), PDF ueber das Teilen-Menue
+// Excel als Download (Android teilt keine xlsx), PDF ueber das Teilen-Menue
 async function saveFile(blob, name) {
   const file = new File([blob], name, { type: blob.type });
   if (!name.endsWith('.xlsx') && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -46,20 +46,43 @@ async function saveFile(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   return true;
 }
+// Schreibt in die geoeffnete Datei zurueck (z.B. Google Drive). null = geht nicht, dann Download
+async function writeBack() {
+  if (!S.handle) return null;
+  try {
+    const mode = { mode: 'readwrite' };
+    if ((await S.handle.queryPermission(mode)) !== 'granted' && (await S.handle.requestPermission(mode)) !== 'granted') return null;
+    if (S.base) {
+      const now = new Uint8Array(await (await S.handle.getFile()).arrayBuffer()), old = new Uint8Array(await S.base.arrayBuffer());
+      if ((now.length !== old.length || now.some((x, i) => x !== old[i])) && !confirm('Die Excel wurde seit dem Laden woanders geändert.\nTrotzdem überschreiben?')) return false;
+    }
+    const out = await S.handle.createWritable();
+    await out.write(S.xlsx); await out.close();
+    if ((await S.handle.getFile()).size !== S.xlsx.size) throw new Error('unvollständig');
+    S.base = S.xlsx; return true;
+  } catch (e) { return null; }
+}
 async function saveExcel() {
-  if (!(await saveFile(S.xlsx, S.name))) return false;
+  const written = await writeBack();
+  if (written === false) return false;
+  if (written === null) {
+    if (S.handle) alert('Direktes Speichern ging nicht. Die Excel wird in „Downloads“ abgelegt.');
+    if (!(await saveFile(S.xlsx, S.name))) return false;
+  }
   S.unsaved = false; S.loadedAt = Date.now(); await remember(); return true;
 }
 
 // Geladene Excel gilt 10 Minuten als aktuell
 const MAX_AGE = 10 * 60e3;
+const target = () => (S.handle ? 'Sie wird in die geöffnete Datei geschrieben.' : 'Sie landet in „Downloads“, beim nächsten Abruf die neueste Datei wählen.');
 const isFresh = (last) => !!last && Date.now() - (last.loadedAt || 0) < MAX_AGE;
 let paintStatus = () => {};
 setInterval(() => paintStatus(), 10000);
 document.addEventListener('visibilitychange', () => paintStatus());
 
-async function openBuffer(blob, name, unsaved, loadedAt = Date.now()) {
+async function openBuffer(blob, name, unsaved, loadedAt = Date.now(), handle = null, base = null) {
   S.wb = await Workbook.load(await blob.arrayBuffer());
+  S.handle = handle; S.base = base;
   S.name = name; S.xlsx = blob; S.unsaved = unsaved; S.loadedAt = loadedAt; S.form = null; S.sel.clear();
   await remember();
 }
@@ -73,11 +96,21 @@ async function start() {
     if (!f) return;
     try { await openBuffer(f, f.name, false); next(); } catch (e) { alert(e.message); }
   };
-  const pick = (fn) => { next = fn; $('#file').click(); };
+  const pick = async (fn) => {
+    next = fn;
+    if (!window.showOpenFilePicker) return $('#file').click();
+    try {
+      const [handle] = await window.showOpenFilePicker({ types: [{ description: 'Excel', accept: { 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'] } }] });
+      const f = await handle.getFile();
+      // Kopie im Speicher, damit sie auch nach dem Ueberschreiben lesbar bleibt
+      const copy = new Blob([await f.arrayBuffer()], { type: f.type });
+      await openBuffer(copy, f.name, false, Date.now(), handle, copy); next();
+    } catch (e) { if (e.name !== 'AbortError') alert(e.message); }
+  };
   // Aktuelle (oder noch nicht gesicherte) Daten wiederverwenden, sonst neu aus der Datei holen
   const withExcel = async (fn) => {
     if (!(last && (last.unsaved || isFresh(last)))) return pick(fn);
-    await openBuffer(last.blob, last.name, last.unsaved, last.loadedAt || 0); fn();
+    await openBuffer(last.blob, last.name, last.unsaved, last.loadedAt || 0, last.handle, last.base); fn();
   };
   const menu = [
     ['＋', 'Neuer Eintrag', 'Einsatz erfassen', () => withExcel(newEntry)],
@@ -89,14 +122,14 @@ async function start() {
     <button class="reload" id="update" aria-label="App aktualisieren"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M19.5 3v4h-4"/></svg></button>
     <button class="status" id="status"></button>
     ${last && last.unsaved ? '<div class="card"><b>⚠️ Excel noch nicht gesichert</b><div class="chips"><button class="chip on" id="save">Excel sichern</button><button class="chip" id="drop" style="color:var(--danger)">Excel verwerfen</button></div></div>' : ''}
-    <div class="card">${menu.map(([i, t, u], n) => `<button class="menu" data-m="${n}"><span class="ico">${i}</span><span class="x"><b>${t}</b><small>${u}</small></span><span class="chev">›</span></button>`).join('')}</div><p class="hint c">Version 26.12.25.1 by Marvin Behrendt</p>`);
+    <div class="card">${menu.map(([i, t, u], n) => `<button class="menu" data-m="${n}"><span class="ico">${i}</span><span class="x"><b>${t}</b><small>${u}</small></span><span class="chev">›</span></button>`).join('')}</div><p class="hint c">Version 26.12.25.2 by Marvin Behrendt</p>`);
   main.querySelectorAll('[data-m]').forEach((b) => (b.onclick = () => Promise.resolve(menu[b.dataset.m][3]()).catch((e) => alert(e.message))));
   if (last && last.unsaved) {
-    $('#save').onclick = async () => { S.name = last.name; S.xlsx = last.blob; if (await saveExcel()) start(); };
+    $('#save').onclick = async () => { S.name = last.name; S.xlsx = last.blob; S.handle = last.handle; S.base = last.base; if (await saveExcel()) start(); };
     $('#drop').onclick = async () => {
       if (!confirm('Excel verwerfen – sicher?\nDie noch nicht gesicherten Änderungen gehen verloren.')) return;
       await store('readwrite', (s) => s.delete('last'));
-      S.wb = null; S.xlsx = null; S.unsaved = false; S.loadedAt = 0; S.form = null; S.sel.clear();
+      S.wb = null; S.xlsx = null; S.handle = null; S.base = null; S.unsaved = false; S.loadedAt = 0; S.form = null; S.sel.clear();
       start();
     };
   }
@@ -144,7 +177,7 @@ async function removeEntry() {
 }
 function changed(title, text) {
   screen(`<div class="ok">✓</div><h1 class="c">${title}</h1><p class="sub c">${h(text)}</p>
-    <p class="hint c">${S.unsaved ? 'Jetzt noch die Excel sichern. Sie landet in „Downloads“, beim nächsten Abruf die neueste Datei wählen.' : 'Excel ist gesichert.'}</p>`,
+    <p class="hint c">${S.unsaved ? `Jetzt noch die Excel sichern. ${target()}` : 'Excel ist gesichert.'}</p>`,
   [['Excel sichern', async () => { if (await saveExcel()) changed(title, text); }], ['Weitere bearbeiten', editList, true], ['Zum Start', start, true]]);
 }
 
@@ -320,7 +353,7 @@ function done(row) {
   const f = S.form;
   screen(`<div class="ok">✓</div><h1 class="c">Eingetragen</h1><p class="sub c">Zeile ${row} in „Übersicht“</p>
     <div class="card">${[['Re.NR', f.nr], ['Kunde', f.kunde], ['Objekt', f.objekt], ['Betrag', euro(hours() * f.lohn)]].map(([a, b]) => `<div class="line"><span>${a}</span><b>${h(b)}</b></div>`).join('')}</div>
-    <p class="hint c">„Nächste Rechnung“ sichert zuerst die Excel. Sie landet in „Downloads“.</p>`,
+    <p class="hint c">„Nächste Rechnung“ sichert zuerst die Excel. ${target()}</p>`,
   [['Nächste Rechnung', async () => { if (await saveExcel()) newEntry(); }, true], ['Rechnung als PDF', () => { S.sel = new Set([f.nr]); choose(); }]]);
 }
 
